@@ -9,7 +9,11 @@ import { stationSheet } from './reader/station.js';
 import { reviewVisit } from './reader/visit-journal.js';
 import { MAX_BYTES, MAX_SHIPMENTS, type Parcel } from './catalog/stock.js';
 import { issueProof, MAX_PROOF, verifyProof } from './receipt/guide-proof.js';
-import { buildGuide, differences, extractMedia } from './reader/navigation.js';
+import { readCorrections, relocateStop, nowAtPages } from './edition/relocation.js';
+import {
+  handoverMedia, handoverText, MAX_HANDOVER, openHandover, packHandover,
+} from './receipt/handover.js';
+import { buildGuide, byMarker, byPage, differences, extractMedia } from './reader/navigation.js';
 import { checkTicket, inspectPages, repairList, visibleText } from './reader/reader-desk.js';
 import { loadFile, loadJSON, storeFile } from './reader/local-files.js';
 
@@ -34,6 +38,11 @@ const usage = [
   'index PROOF NOTE_LIST TOPIC_LIST',
   'topic PROOF NOTE_LIST TOPIC_LIST PHRASE',
   'station PROOF STATION FIRST_PAGE LAST_PAGE',
+  'relocate OLD_PROOF NEW_PROOF CORRECTIONS KIND VALUE',
+  'handover OLD_PROOF NEW_PROOF CORRECTIONS OUTPUT',
+  'receive HANDOVER',
+  'handover-read HANDOVER MARKER',
+  'handover-media HANDOVER MARKER VOLUME KEY OUTPUT',
 ];
 
 function expectArgs(args:string[], size:number) {
@@ -164,6 +173,54 @@ export async function run(cmd:string|undefined,args:string[]) {
     }
     const dictionary=buildTopicIndex(opened.guide,await loadJSON(args[2]!),result);
     return cmd==='index'?dictionary:lookupTopic(dictionary,args[3]!);
+  }
+  if (cmd==='relocate') {
+    expectArgs(args,5);
+    const before=verifyProof(await loadFile(args[0]!,MAX_PROOF));
+    const after=verifyProof(await loadFile(args[1]!,MAX_PROOF));
+    const sheet=readCorrections(await loadJSON(args[2]!),
+      before.guide.outcome.edition.revision,after.guide.outcome.edition.revision);
+    const kind=args[3];
+    let stop;
+    if (kind==='marker') {
+      stop=byMarker(before.guide,args[4]!);
+    } else if (kind==='page') {
+      stop=byPage(before.guide,number(args[4]!));
+    } else {
+      throw new RangeError('查询类别只接受 marker 或 page');
+    }
+    const revision=before.guide.outcome.edition.revision;
+    if (!stop) {
+      return {revision,verdict:'unlisted',found:null,text:null,relocation:null,nowAtPages:[]};
+    }
+    const found={marker:stop.marker,from:stop.from,through:stop.through,status:stop.status};
+    const text=stop.main.state==='ready'?visibleText(before.guide,stop.marker):null;
+    return {revision,toRevision:after.guide.outcome.edition.revision,verdict:stop.status,found,text,
+      relocation:relocateStop(stop,after.guide.outcome.route,sheet),
+      nowAtPages:nowAtPages(stop,after.guide.outcome.route)};
+  }
+  if (cmd==='handover') {
+    expectArgs(args,4);
+    const output=packHandover(await loadFile(args[0]!,MAX_PROOF),await loadFile(args[1]!,MAX_PROOF),
+      await loadJSON(args[2]!));
+    await storeFile(args[3]!,output);
+    return {bytes:output.length};
+  }
+  if (cmd==='receive') {
+    expectArgs(args,1);
+    const {guide:_carried,...report}=openHandover(await loadFile(args[0]!,MAX_HANDOVER));
+    return report;
+  }
+  if (cmd==='handover-read') {
+    expectArgs(args,2);
+    return handoverText(openHandover(await loadFile(args[0]!,MAX_HANDOVER)),args[1]!);
+  }
+  if (cmd==='handover-media') {
+    expectArgs(args,5);
+    const pack=openHandover(await loadFile(args[0]!,MAX_HANDOVER));
+    const output=handoverMedia(pack,args[1]!,args[2]!,number(args[3]!));
+    await storeFile(args[4]!,output);
+    return {bytes:output.length};
   }
   const counts: Record<string,number> = {verify:1,lookup:4,range:3,read:2,media:5,'film-range':6,station:4,compare:2};
   if (!Object.hasOwn(counts,cmd)) {
